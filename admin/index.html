@@ -886,6 +886,11 @@ health'></textarea>
             <input name="NZB_TRIAGE_ENABLED" type="hidden" value="false" />
             <input name="NZB_TRIAGE_MODE" type="hidden" value="disabled" />
             <input name="NZB_TRIAGE_HEALTH_METHOD" type="hidden" value="headers" />
+            <label class="checkbox" id="autoCheckNextEpisodeLabel">
+              <input name="NZB_TRIAGE_AUTO_CHECK_NEXT_EPISODE" type="checkbox" id="autoCheckNextEpisodeToggle" />
+              <span>Automatically health-check the next episode</span>
+              <span class="field-hint">After this episode's health checks finish, prepare the next released episode in the background.</span>
+            </label>
             <p class="warning hidden" id="healthPaidWarning">Mark at least one indexer as paid (manager list or direct Newznab) before running health checks.</p>
             <label>Usenet Provider Host
               <input name="NZB_TRIAGE_NNTP_HOST" type="text" placeholder="news.easynews.com" data-health-required="true" />

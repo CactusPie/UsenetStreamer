@@ -104,6 +104,7 @@ const autoAdvanceQueue = require('./src/services/autoAdvanceQueue');
 const backgroundTriage = require('./src/services/backgroundTriage');
 const diskNzbCache = require('./src/cache/diskNzbCache');
 const profileManager = require('./src/services/profileManager');
+const { resolveNextEpisode } = require('./src/utils/nextEpisode');
 
 // Periodic janitor — prune caches + sessions on a timer so RAM/disk stay
 // bounded without relying on an admin config-save. unref() so it never keeps
@@ -893,6 +894,7 @@ let TRIAGE_ARCHIVE_SAMPLE_COUNT = 1;
 let TRIAGE_REUSE_POOL = toBoolean(process.env.NZB_TRIAGE_REUSE_POOL, true);
 let TRIAGE_NNTP_KEEP_ALIVE_MS = toPositiveInt(process.env.NZB_TRIAGE_NNTP_KEEP_ALIVE_MS, 0);
 let TRIAGE_PREFETCH_FIRST_VERIFIED = toBoolean(process.env.NZB_TRIAGE_PREFETCH_FIRST_VERIFIED, true);
+let TRIAGE_AUTO_CHECK_NEXT_EPISODE = toBoolean(process.env.NZB_TRIAGE_AUTO_CHECK_NEXT_EPISODE, false);
 let SMART_PLAY_MODE = (process.env.NZB_SMART_PLAY_MODE || 'fastest').trim().toLowerCase() === 'top-ranked' ? 'top-ranked' : 'fastest';
 deriveStreamProtection(); // must run AFTER TRIAGE_PREFETCH_FIRST_VERIFIED is declared (overrides for none/smart-play)
 
@@ -1146,6 +1148,7 @@ function rebuildRuntimeConfig({ log = true } = {}) {
   RESOLUTION_LIMIT_PER_QUALITY = parseResolutionLimitValue(process.env.NZB_RESOLUTION_LIMIT_PER_QUALITY);
 
   TRIAGE_PREFETCH_FIRST_VERIFIED = toBoolean(process.env.NZB_TRIAGE_PREFETCH_FIRST_VERIFIED, true);
+  TRIAGE_AUTO_CHECK_NEXT_EPISODE = toBoolean(process.env.NZB_TRIAGE_AUTO_CHECK_NEXT_EPISODE, false);
   SMART_PLAY_MODE = (process.env.NZB_SMART_PLAY_MODE || 'fastest').trim().toLowerCase() === 'top-ranked' ? 'top-ranked' : 'fastest';
   deriveStreamProtection();
   TRIAGE_TIME_BUDGET_MS = toPositiveInt(process.env.NZB_TRIAGE_TIME_BUDGET_MS, 25000);
@@ -1196,6 +1199,7 @@ function rebuildRuntimeConfig({ log = true } = {}) {
       autoAdvanceEnabled: AUTO_ADVANCE_ENABLED,
       autoAdvanceBackupCount: AUTO_ADVANCE_BACKUP_COUNT,
       prefetchFirstVerified: TRIAGE_PREFETCH_FIRST_VERIFIED,
+      autoCheckNextEpisode: TRIAGE_AUTO_CHECK_NEXT_EPISODE,
       smartPlayMode: SMART_PLAY_MODE,
       allowedResolutions: ALLOWED_RESOLUTIONS,
       resolutionLimitPerQuality: RESOLUTION_LIMIT_PER_QUALITY,
@@ -1268,6 +1272,7 @@ const ADMIN_CONFIG_KEYS = [
   'NZB_TRIAGE_DOWNLOAD_CONCURRENCY',
   'NZB_TRIAGE_MAX_CONNECTIONS',
   'NZB_TRIAGE_PREFETCH_FIRST_VERIFIED',
+  'NZB_TRIAGE_AUTO_CHECK_NEXT_EPISODE',
   'NZB_SMART_PLAY_MODE',
   'NZB_TRIAGE_MAX_PARALLEL_NZBS',
   'NZB_TRIAGE_STAT_SAMPLE_COUNT',
@@ -1429,8 +1434,50 @@ const STREAM_HIGH_WATER_MARK = (() => {
 const STREAM_CACHE_MAX_ENTRIES = 1000; // Max entries in stream response cache
 
 const CINEMETA_URL = 'https://v3-cinemeta.strem.io/meta';
+const nextEpisodePrewarms = new Set();
 const pipelineAsync = promisify(pipeline);
 const posixPath = path.posix;
+
+function prewarmNextEpisode(meta, metaPromise, currentEpisode, baseIdentifier, profileName) {
+  const profileKey = profileName || 'default';
+  const prewarmKey = `${profileKey}:${baseIdentifier}:${currentEpisode?.season}:${currentEpisode?.episode}`;
+  if (nextEpisodePrewarms.has(prewarmKey)) return;
+  nextEpisodePrewarms.add(prewarmKey);
+
+  setImmediate(async () => {
+    let nextEpisode = null;
+    try {
+      if (!TRIAGE_AUTO_CHECK_NEXT_EPISODE) return;
+      const currentProfile = profileName ? profileManager.getEffectiveConfig(profileName) : null;
+      if (profileName && !currentProfile) return;
+      if (!resolveRequestProtection(currentProfile).triageEnabled) return;
+
+      const resolvedMeta = meta || (metaPromise ? await metaPromise : null);
+      nextEpisode = resolveNextEpisode(resolvedMeta, currentEpisode, baseIdentifier);
+      if (!nextEpisode) {
+        console.log('[NEXT EPISODE] No released episode found after current episode', currentEpisode);
+        return;
+      }
+
+      const pathSegments = [ADDON_STREAM_TOKEN];
+      if (profileName) pathSegments.push(profileName);
+      pathSegments.push('stream', 'series', `${nextEpisode.id}.json`);
+      const prewarmUrl = `http://127.0.0.1:${currentPort}/${pathSegments.filter(Boolean).map(encodeURIComponent).join('/')}`;
+
+      console.log(`[NEXT EPISODE] Starting health checks for S${nextEpisode.season}E${nextEpisode.episode}`);
+      await axios.get(prewarmUrl, {
+        headers: { 'x-usenet-streamer-next-episode-prewarm': '1' },
+        timeout: 120000,
+      });
+      console.log(`[NEXT EPISODE] Prepared S${nextEpisode.season}E${nextEpisode.episode}`);
+    } catch (error) {
+      const episodeLabel = nextEpisode ? `S${nextEpisode.season}E${nextEpisode.episode}` : 'next episode';
+      console.warn(`[NEXT EPISODE] Failed to prepare ${episodeLabel}: ${error.message}`);
+    } finally {
+      nextEpisodePrewarms.delete(prewarmKey);
+    }
+  });
+}
 
 // Eagerly initialize the stream-params encryption key so it appears in
 // runtime-env.json immediately on first startup (not deferred to first request).
@@ -1578,7 +1625,12 @@ async function streamHandler(req, res) {
   const effTriageMode = effProtection.triageMode;
   const effAutoAdvanceEnabled = effProtection.autoAdvanceEnabled;
   const effAutoAdvanceBackupCount = effProtection.backupCount;
-  const effPrefetchFirstVerified = effProtection.prefetchFirstVerified;
+  const isNextEpisodePrewarm = req.get('x-usenet-streamer-next-episode-prewarm') === '1';
+  const effPrefetchFirstVerified = !isNextEpisodePrewarm && effProtection.prefetchFirstVerified;
+  const shouldAutoCheckNextEpisode = TRIAGE_AUTO_CHECK_NEXT_EPISODE
+    && effTriageEnabled
+    && type === 'series'
+    && !isNextEpisodePrewarm;
   // Per-profile streaming mode (native vs nzbdav). Default profile uses the global
   // STREAMING_MODE -> byte-identical. Drives native-vs-nzbdav stream building + the
   // nzbdav-only feature guards below. getEffectiveConfig already resolved the profile's
@@ -1717,6 +1769,17 @@ async function streamHandler(req, res) {
         const tvdbLookup = await tvdbService.getTvdbIdForSeries(incomingImdbId);
         if (tvdbLookup?.tvdbId) {
           incomingTvdbId = tvdbLookup.tvdbId;
+        }
+      }
+    }
+
+    if (type === 'series' && shouldAutoCheckNextEpisode && incomingTvdbId && !incomingImdbId && tmdbService.isConfigured()) {
+      const tmdbLookup = await tmdbService.findByExternalId(incomingTvdbId, 'tvdb_id', 'tv');
+      if (tmdbLookup?.tmdbId) {
+        incomingTmdbId = incomingTmdbId || String(tmdbLookup.tmdbId);
+        const externalIds = await tmdbService.getExternalIds(tmdbLookup.tmdbId, 'series');
+        if (externalIds?.imdbId) {
+          incomingImdbId = externalIds.imdbId.startsWith('tt') ? externalIds.imdbId : `tt${externalIds.imdbId}`;
         }
       }
     }
@@ -2004,15 +2067,20 @@ async function streamHandler(req, res) {
       });
     }
 
-    const needsCinemeta = !skipMetadataFetch && !shouldUseTmdb && (
-      needsStrictSeriesTvdb
-      || needsRelaxedMetadata
-      || easynewsService.requiresCinemetaMetadata(isSpecialRequest)
-    );
+    const needsNextEpisodeMetadata = shouldAutoCheckNextEpisode
+      && Boolean(requestedEpisode)
+      && !isAnimeRequest;
+    const needsCinemetaForSearch = !skipMetadataFetch && !shouldUseTmdb && (
+        needsStrictSeriesTvdb
+        || needsRelaxedMetadata
+        || easynewsService.requiresCinemetaMetadata(isSpecialRequest)
+      );
+    const needsCinemeta = needsNextEpisodeMetadata || needsCinemetaForSearch;
 
     let cinemetaPromise = null;
     if (needsCinemeta) {
-      const cinemetaPath = type === 'series' ? `series/${baseIdentifier}.json` : `${type}/${baseIdentifier}.json`;
+      const cinemetaIdentifier = incomingImdbId || baseIdentifier;
+      const cinemetaPath = type === 'series' ? `series/${cinemetaIdentifier}.json` : `${type}/${cinemetaIdentifier}.json`;
       const cinemetaUrl = `${CINEMETA_URL}/${cinemetaPath}`;
       console.log(`[CINEMETA] Starting Cinemeta fetch in background from ${cinemetaUrl}`);
       cinemetaPromise = axios.get(cinemetaUrl, { timeout: 10000 })
@@ -2294,7 +2362,7 @@ async function streamHandler(req, res) {
       // Wait for Cinemeta if applicable
       let cinemetaTitleCandidate = null;
       const cinemetaWaitStartTs = Date.now();
-      if (cinemetaPromise) {
+      if (cinemetaPromise && needsCinemetaForSearch) {
         console.log('[CINEMETA] Waiting for Cinemeta metadata');
         cinemetaMeta = await cinemetaPromise;
         console.log(`[CINEMETA] Cinemeta fetch completed in ${Date.now() - cinemetaWaitStartTs} ms`);
@@ -4302,6 +4370,14 @@ async function streamHandler(req, res) {
 
     res.json(responsePayload);
 
+    const hasCompletedCachedTriage = usingCachedSearchResults
+      && Boolean(cachedSearchMeta?.triageComplete)
+      && triageDecisions.size > 0;
+    if (shouldAutoCheckNextEpisode
+        && ((shouldAttemptTriage && triageCompleteForCache) || hasCompletedCachedTriage)) {
+      prewarmNextEpisode(cinemetaMeta, cinemetaPromise, requestedEpisode, baseIdentifier, req.profileName);
+    }
+
     // Background triage: start health checking after the response is sent
     if (shouldAttemptBackgroundTriage && effStreamingMode !== 'native' && TRIAGE_NNTP_CONFIG && triageCandidatesToRun.length > 0) {
       // Reuse existing background session if it's still running or has results
@@ -4314,6 +4390,13 @@ async function streamHandler(req, res) {
           blocked: progress.blocked,
           complete: progress.triageComplete,
         });
+        if (shouldAutoCheckNextEpisode && existingBgSession.runPromise) {
+          existingBgSession.runPromise.then(() => {
+            prewarmNextEpisode(cinemetaMeta, cinemetaPromise, requestedEpisode, baseIdentifier, req.profileName);
+          }).catch((err) => {
+            console.warn(`[NEXT EPISODE] Current episode health checks failed: ${err.message}`);
+          });
+        }
       } else {
       setImmediate(() => {
         try {
@@ -4358,7 +4441,7 @@ async function streamHandler(req, res) {
               });
             });
           };
-          backgroundTriage.start(contentKey, triagePool, bgTriageOptions, {
+          backgroundTriageSession = backgroundTriage.start(contentKey, triagePool, bgTriageOptions, {
             queueToNzbdav,
             getCachedEntry: (url) => diskNzbCache.getFromDisk(url),
             category: categoryForType,
@@ -4388,6 +4471,14 @@ async function streamHandler(req, res) {
               }
             },
           });
+
+          if (shouldAutoCheckNextEpisode && backgroundTriageSession?.runPromise) {
+            backgroundTriageSession.runPromise.then(() => {
+              prewarmNextEpisode(cinemetaMeta, cinemetaPromise, requestedEpisode, baseIdentifier, req.profileName);
+            }).catch((err) => {
+              console.warn(`[NEXT EPISODE] Current episode health checks failed: ${err.message}`);
+            });
+          }
 
           // After background triage completes, patch decisions into the stream cache
           // so the next visit shows ✅/⚠️/🚫 badges on individual streams

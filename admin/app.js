@@ -1478,6 +1478,7 @@
   const smartPlayModeSelect = document.getElementById('smartPlayModeSelect');
   const healthCheckCredentialsGroup = document.getElementById('healthCheckCredentialsGroup');
   const protectionNntpNote = document.getElementById('protectionNntpNote');
+  const autoCheckNextEpisodeToggle = document.getElementById('autoCheckNextEpisodeToggle');
   const healthRequiredFields = Array.from(configForm.querySelectorAll('[data-health-required]'));
   const triageCandidateSelect = configForm.querySelector('select[name="NZB_TRIAGE_MAX_CANDIDATES"]');
   const triageConnectionsInput = configForm.querySelector('input[name="NZB_TRIAGE_MAX_CONNECTIONS"]');
@@ -1539,6 +1540,10 @@
     const mode = streamProtectionSelect?.value || 'none';
     const needsNntp = ['health-check', 'health-check-auto-advance', 'smart-play-only', 'smart-play'].includes(mode);
     const hasAutoAdvance = ['auto-advance', 'health-check-auto-advance', 'smart-play'].includes(mode);
+
+    if (autoCheckNextEpisodeToggle) {
+      autoCheckNextEpisodeToggle.disabled = !needsNntp;
+    }
 
     // Show/hide NNTP credentials section — always visible now
     // (needed for Zyclops even in no-protection/auto-advance modes)
