@@ -5,6 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
+const { buildContentDisposition } = require('../utils/contentDisposition');
 const { promisify } = require('util');
 const { pipeline } = require('stream');
 const cache = require('../cache');
@@ -245,7 +246,13 @@ async function addNzbToNzbdav({ downloadUrl, cachedEntry = null, category, jobLa
     const dlConfig = {
       responseType: 'arraybuffer',
       timeout: 30000,
-      headers: { 'User-Agent': downloadUa },
+      headers: {
+        'User-Agent': downloadUa,
+        // Look like SABnzbd fetching the NZB, not axios: generic Accept and a
+        // plain gzip/deflate encoding (drops axios's "compress, br" tell).
+        Accept: '*/*',
+        'Accept-Encoding': 'gzip, deflate',
+      },
       validateStatus: (status) => status < 500,
       proxy: false,
     };
@@ -803,6 +810,16 @@ async function streamFileResponse(req, res, absolutePath, emulateHead, logPrefix
   return true;
 }
 
+// HTTP header values must be Latin1. Error messages can contain non-Latin1
+// characters (e.g. the em-dash in "…exhausted — no more options"), which makes
+// res.setHeader throw ERR_INVALID_CHAR — and since these headers sit on the
+// failure/recovery path, that would 500 the request instead of serving the
+// fallback video. The X-NZBDav-Failure header is diagnostic only, so strip it
+// to printable ASCII and cap the length; never let it break recovery.
+function sanitizeHeaderValue(value) {
+  return String(value == null ? '' : value).replace(/[^\x20-\x7E]/g, '-').slice(0, 256);
+}
+
 async function streamFailureVideo(req, res, failureError) {
   if (res.destroyed || res.writableEnded) {
     console.warn('[FAILURE STREAM] Response already closed, skipping failure video');
@@ -818,7 +835,7 @@ async function streamFailureVideo(req, res, failureError) {
   const failureMessage = failureError?.failureMessage || failureError?.message || 'NZBDav download failed';
 
   if (!res.headersSent) {
-    res.setHeader('X-NZBDav-Failure', failureMessage);
+    res.setHeader('X-NZBDav-Failure', sanitizeHeaderValue(failureMessage));
   }
 
   console.warn(`[FAILURE STREAM] Serving failure video due to NZBDav failure: ${failureMessage}`);
@@ -840,7 +857,7 @@ async function streamVideoTypeFailure(req, res, failureError) {
   const failureMessage = failureError?.failureMessage || failureError?.message || 'NZB did not contain a playable video file';
 
   if (!res.headersSent) {
-    res.setHeader('X-NZBDav-Failure', failureMessage);
+    res.setHeader('X-NZBDav-Failure', sanitizeHeaderValue(failureMessage));
   }
 
   console.warn(`[NO VIDEO STREAM] Serving failure video (no playable files): ${failureMessage}`);
@@ -919,7 +936,7 @@ async function proxyNzbdavStream(req, res, viewPath, fileNameHint = '') {
       headers: {
         'User-Agent': headers['User-Agent'] || `UsenetStreamer/${ADDON_VERSION}`
       },
-      timeout: 30000,
+      timeout: NZBDAV_STREAM_TIMEOUT_MS,
       validateStatus: (status) => status < 500,
       httpAgent: nzbdavHttpAgent,
       httpsAgent: nzbdavHttpsAgent
@@ -956,7 +973,7 @@ async function proxyNzbdavStream(req, res, viewPath, fileNameHint = '') {
     res.setHeader('Content-Type', inferredMime);
     res.setHeader('Content-Length', String(totalFileSize));
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Disposition', `inline; filename="${sanitizedFileName}"`);
+    res.setHeader('Content-Disposition', buildContentDisposition(sanitizedFileName));
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Content-Type,Accept-Ranges');
     res.setHeader('X-Total-Length', String(totalFileSize));
@@ -1028,7 +1045,7 @@ async function proxyNzbdavStream(req, res, viewPath, fileNameHint = '') {
   const incomingDisposition = nzbdavResponse.headers?.['content-disposition'];
   const hasFilenameInDisposition = typeof incomingDisposition === 'string' && /filename=/i.test(incomingDisposition);
   if (!hasFilenameInDisposition) {
-    res.setHeader('Content-Disposition', `inline; filename="${sanitizedFileName}"`);
+    res.setHeader('Content-Disposition', buildContentDisposition(sanitizedFileName));
   }
 
   const inferredMime = inferMimeType(sanitizedFileName);

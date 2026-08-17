@@ -69,6 +69,7 @@ const { sanitizeErrorForClient, TRIAGE_FINAL_STATUSES, isTriageFinalStatus, buil
 const { maskSensitiveValues, unsentinelValues, CREDENTIAL_MASK_SENTINEL, SENSITIVE_KEYS, SENSITIVE_KEY_PATTERNS, isSensitiveKey } = require('./src/utils/credentialMask');
 const { buildTriageNntpConfig, buildNntpServersArray } = require('./src/services/triage/nntpConfig');
 const { sanitizeStrictSearchPhrase, cleanSearchTitle, matchesStrictSearch, normaliseTitle, levenshteinRatio, titleSimilarityCheck, TITLE_SIMILARITY_THRESHOLD } = require('./src/utils/stringUtils');
+const { buildContentDisposition } = require('./src/utils/contentDisposition');
 const { formatResolutionBadge, extractQualityFeatureBadges, summarizeNewznabPlan } = require('./src/utils/formatters');
 const { normalizeUsenetGroup, extractUsenetGroup, extractFileCount, parseAllowedResolutionList, parseResolutionLimitValue, isResultFromPaidIndexer, dedupeResultsByTitle, DEDUPE_MODES } = require('./src/utils/resultUtils');
 
@@ -122,7 +123,7 @@ setInterval(() => {
 
 const app = express();
 let currentPort = Number(process.env.PORT || 7000);
-const ADDON_VERSION = '1.8.2';
+const ADDON_VERSION = '1.8.4';
 const DEFAULT_ADDON_NAME = 'UsenetStreamer';
 let serverInstance = null;
 const SERVER_HOST = '0.0.0.0';
@@ -2501,7 +2502,7 @@ async function streamHandler(req, res) {
             // "A B and C ..."); the year/SxxEyy suffix is alphanumeric so it
             // survives. ASCII-normalize first (handles CJK / transliteration),
             // then clean.
-            textQueryFallbackValue = cleanSearchTitle(tmdbService.normalizeToAscii(rawFallback));
+            textQueryFallbackValue = cleanSearchTitle(tmdbService.normalizeToAscii(rawFallback), tmdbMetadata?.originalLanguage);
             if (textQueryFallbackValue && textQueryFallbackValue !== rawFallback) {
               console.log(`${INDEXER_LOG_PREFIX} Normalized text query to ASCII`, { original: rawFallback, normalized: textQueryFallbackValue });
             }
@@ -2563,7 +2564,7 @@ async function streamHandler(req, res) {
             // Strip punctuation so the query matches release-name tokens
             // ("A, B & C (...)" → "A B and C ..."); ratio guard above already
             // ran on the uncleaned title.
-            let normalizedQuery = cleanSearchTitle(normalizedBase);
+            let normalizedQuery = cleanSearchTitle(normalizedBase, titleObj.language);
             if (!normalizedQuery) return;
             if (type === 'movie' && Number.isFinite(releaseYear)) {
               normalizedQuery = `${normalizedQuery} ${releaseYear}`;
@@ -2636,6 +2637,7 @@ async function streamHandler(req, res) {
           requestLacksIdentifiers,
           strictMode: !isSpecialRequest && (type === 'movie' || type === 'series'),
           normalizeToAscii: tmdbService.normalizeToAscii,
+          originalLanguage: tmdbMetadata?.originalLanguage || null,
         });
         if (easynewsSearchParams) {
           console.log('[EASYNEWS] Prepared search queries', { count: easynewsSearchParams.queries.length, queries: easynewsSearchParams.queries });
@@ -4745,6 +4747,18 @@ async function streamHandler(req, res) {
   app.get(route, streamHandler);
 });
 
+// True only when the request is the START of a stream — no Range header, or a
+// Range beginning at byte 0. Byte offsets are NOT portable across releases
+// (different encode/size/layout), so auto-advancing to a different file is only
+// safe at the start; substituting into a mid-file range (or a suffix range)
+// would answer offset N with another release's offset N and corrupt playback.
+function isStreamStartRequest(req) {
+  const range = req && req.headers && req.headers.range;
+  if (!range) return true;
+  const m = /^bytes=(\d+)-/i.exec(String(range).trim());
+  return Boolean(m) && Number(m[1]) === 0;
+}
+
 // --- Smart Play endpoint ---
 // When user clicks Smart Play, wait for the first healthy NZB from the background triage session,
 // then proxy the stream. If that stream fails, try the next auto-advance automatically.
@@ -4970,6 +4984,17 @@ async function handleSmartPlay(req, res) {
       await nzbdavService.proxyNzbdavStream(req, res, readySlot.viewPath, readySlot.fileName || '');
     } catch (proxyError) {
       if (proxyError?.isNzbdavFailure || proxyError?.code === 'ERR_STREAM_PREMATURE_CLOSE') {
+        // Only auto-advance to a different release at the START of a stream.
+        // Byte offsets aren't portable across releases, so substituting into a
+        // mid-file range would answer this offset with another release's bytes
+        // and corrupt playback. On a mid-file failure, error out so the player
+        // restarts from byte 0 (where a verified release can be swapped in).
+        if (!isStreamStartRequest(req)) {
+          console.warn(`[SMART-PLAY] Mid-file failure for ${readySlot.title}; not auto-advancing (byte offsets aren't portable) — erroring so the player restarts.`);
+          if (!res.headersSent) res.status(502).json({ error: sanitizeErrorForClient(proxyError) });
+          else res.end();
+          return;
+        }
         // Mark as failed and try the next auto-advance
         console.warn(`[SMART-PLAY] Stream failed for ${readySlot.title}: ${proxyError.message}, trying next auto-advance...`);
         bgSession.markFailed(readySlot.downloadUrl);
@@ -5050,7 +5075,7 @@ async function handleNzbdavStream(req, res) {
         res.setHeader('Content-Type', inferredMime);
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Content-Type,Accept-Ranges');
-        res.setHeader('Content-Disposition', `inline; filename="${(cachedStream.fileName || 'stream').replace(/[\\/:*?"<>|]+/g, '_')}"`);
+        res.setHeader('Content-Disposition', buildContentDisposition(cachedStream.fileName || 'stream'));
         if (Number.isFinite(totalSize)) {
           res.setHeader('Content-Length', String(totalSize));
           res.setHeader('X-Total-Length', String(totalSize));
@@ -5161,7 +5186,7 @@ async function handleNzbdavStream(req, res) {
       res.setHeader('Content-Type', inferredMime);
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Expose-Headers', 'Content-Length,Content-Range,Content-Type,Accept-Ranges');
-      res.setHeader('Content-Disposition', `inline; filename="${(streamData.fileName || 'stream').replace(/[\\/:*?"<>|]+/g, '_')}"`);
+      res.setHeader('Content-Disposition', buildContentDisposition(streamData.fileName || 'stream'));
       if (Number.isFinite(totalSize)) {
         res.setHeader('Content-Length', String(totalSize));
         res.setHeader('X-Total-Length', String(totalSize));
@@ -5186,7 +5211,12 @@ async function handleNzbdavStream(req, res) {
       const bgSession = effProtection.autoAdvanceEnabled && contentKey ? backgroundTriage.getSession(contentKey) : null;
       const fbSession = effProtection.autoAdvanceEnabled && contentKey && !bgSession ? autoAdvanceQueue.getSession(contentKey) : null;
       const activeSession = bgSession || fbSession;
-      if (activeSession && !res.headersSent) {
+      // Only substitute a different release at the START of a stream. Byte
+      // offsets aren't portable across releases (different encode/size/layout),
+      // so swapping the backing file into a mid-file range would answer this
+      // offset with another release's bytes and corrupt playback. A mid-file
+      // failure falls through to an error below so the player restarts from 0.
+      if (activeSession && isStreamStartRequest(req) && !res.headersSent) {
         console.log(`[AUTO-ADVANCE] Attempting auto-advance for ${contentKey}...`);
         // Mark the clicked URL as failed
         activeSession.markFailed(downloadUrl);
@@ -5253,11 +5283,18 @@ async function handleNzbdavStream(req, res) {
       }
 
       if (!res.headersSent) {
-        const served = await nzbdavService.streamFailureVideo(req, res, error);
-        if (!served && !res.headersSent) {
+        if (!isStreamStartRequest(req)) {
+          // Mid-file range failure: the failure video's bytes don't belong at
+          // this offset either (same portability problem as substituting a
+          // release). Return an error so the player restarts from byte 0.
           res.status(502).json({ error: sanitizeErrorForClient(error) });
-        } else if (!served) {
-          res.end();
+        } else {
+          const served = await nzbdavService.streamFailureVideo(req, res, error);
+          if (!served && !res.headersSent) {
+            res.status(502).json({ error: sanitizeErrorForClient(error) });
+          } else if (!served) {
+            res.end();
+          }
         }
       } else {
         // Headers already sent (mid-stream failure) — just close the connection
@@ -5330,7 +5367,7 @@ async function handleNzbFetch(req, res) {
     const safeName = rawName.replace(/[^\w.\-]+/g, '_').slice(0, 120) || 'stream';
     const fileName = /\.nzb$/i.test(safeName) ? safeName : `${safeName}.nzb`;
     res.setHeader('Content-Type', 'application/x-nzb+xml');
-    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('Content-Disposition', buildContentDisposition(fileName, 'attachment'));
     if (req.method === 'HEAD') { res.status(200).end(); return; }
     res.status(200).send(buffer);
   } catch (error) {
